@@ -7,3 +7,6 @@ data/leaks.csv
 data/demand.npz
 *.npz
 !models/norm_*.npz
+outputs_*/
+code/en??????
+*.log
