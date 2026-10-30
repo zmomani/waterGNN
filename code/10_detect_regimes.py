@@ -30,8 +30,12 @@ ap.add_argument("--residual", default="hidden", choices=["hidden", "normal"],
                      "normal: hour-of-week normal of each node minus reconstruction from all sensors")
 ap.add_argument("--wide", action="store_true", help="wider grid of detector settings")
 ap.add_argument("--only", default="", help="run one model only (GNN, Ridge or MLP) and add it to the existing results")
+ap.add_argument("--mute-caps", default="168,336,672,inf",
+                help="candidate caps on the mute duration, in supply hours, chosen on the validation year with the other settings")
+ap.add_argument("--mlp-seed", type=int, default=0)
 args = ap.parse_args()
 MODELS, RES = ROOT / "models", ROOT / "results"
+MUTE_CAPS = [float(c) for c in args.mute_caps.split(",")]
 norm = np.load(MODELS / f"norm_{args.tag}.npz"); MU, SD = norm["mu"], norm["sd"]
 from gnn_load import load_model
 model = load_model(args.tag, args.aware)
@@ -143,10 +147,11 @@ def fit_mlp(tr, epochs=300):
     with one sensor group hidden per sample."""
     net = torch.nn.Sequential(torch.nn.Linear(71, 128), torch.nn.ReLU(), torch.nn.Linear(128, 128), torch.nn.ReLU(),
                               torch.nn.Linear(128, 128), torch.nn.ReLU(), torch.nn.Linear(128, len(J)))
-    cache = MODELS / f"mlp_{args.tag.replace('_tuned', '_hide')}.pt"
+    base = args.tag.replace('_tuned', '_hide')
+    cache = MODELS / (f"mlp_{base}.pt" if args.mlp_seed == 0 else f"mlp_{base}_seed{args.mlp_seed}.pt")
     if cache.exists():
         net.load_state_dict(torch.load(cache)); return net.eval()
-    torch.manual_seed(0); rng = np.random.default_rng(0); n = len(tr["time"])
+    torch.manual_seed(args.mlp_seed); rng = np.random.default_rng(args.mlp_seed); n = len(tr["time"])
     Y = torch.tensor(((tr["truth"] - MU) / SD)[:, J]); L = torch.tensor(tr["live"][:, J])
     opt = torch.optim.Adam(net.parameters(), lr=1e-3)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=2e-3, total_steps=epochs * (n // 64 + 1))
@@ -164,20 +169,27 @@ def field_mlp(run, net):
         return (sum(net(mlp_in(run, GROUP_MASK[k])) for k in range(3)) / 3 - net(mlp_in(run))).numpy()
 
 
-def detect(z, live, times, kappa, h, mute_radius, calm_window):
-    c = np.zeros(z.shape[1]); muted = np.zeros(z.shape[1], bool); out = []
+def detect(z, live, times, kappa, h, mute_radius, calm_window, max_mute=np.inf):
+    """One-sided cumulative sum per junction. A node muted by an alarm is released when its residual
+    has been calm for calm_window supply hours, or, whatever its residual, after max_mute supply hours
+    (the cap keeps a leak that is never repaired from silencing its neighbourhood for the rest of the year)."""
+    c = np.zeros(z.shape[1]); muted = np.zeros(z.shape[1], bool); mt = np.zeros(z.shape[1]); out = []
     for t in range(len(z)):
         upd = live[t] & ~muted
         c[upd] = np.maximum(0.0, c[upd] + z[t, upd] - kappa)
-        if muted.any() and t >= calm_window and t % 6 == 0:
-            lw = live[t - calm_window:t]; n = lw.sum(0)
-            mean = (z[t - calm_window:t] * lw).sum(0) / np.maximum(n, 1)
-            calm = (n > 0) & (mean < kappa)
-            c[muted & calm] = 0.0; muted &= ~calm
+        if muted.any():
+            mt[muted & live[t]] += 1
+            release = muted & (mt >= max_mute)
+            if t >= calm_window and t % 6 == 0:
+                lw = live[t - calm_window:t]; n = lw.sum(0)
+                mean = (z[t - calm_window:t] * lw).sum(0) / np.maximum(n, 1)
+                release |= muted & (n > 0) & (mean < kappa)
+            c[release] = 0.0; mt[release] = 0; muted &= ~release
         if (c[~muted] > h).any():
             s = int(np.argmax(np.where(muted, -np.inf, c)))
             out.append((PIPES[s], times[t]))
-            muted |= NDIST[s] <= mute_radius
+            newly = (NDIST[s] <= mute_radius) & ~muted
+            mt[newly] = 0; muted |= newly
     return out
 
 
@@ -218,23 +230,40 @@ for mname, field in [(m, FIELD[m]) for m in todo]:
     best = None
     GRID = ([0.25, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0], [10, 25, 50, 200, 800, 3200], [600.0, 1200.0], [24, 168, 720]) if args.wide \
         else ([0.5, 1.0, 1.5, 2.0], [50, 200, 800, 3200], [600.0, 1200.0], [24, 168])
-    for kappa, h, rad, calm in itertools.product(*GRID):
-        sc = scoring.score_detections(detect(zs["val"][warm:], val["live"][warm:][:, J], val["time"][warm:], kappa, h, rad, calm),
-                                      lab_val, "2018-01-29", "2018-12-31 23:55")
+    def val_score(kappa, h, rad, calm, cap):
+        return scoring.score_detections(detect(zs["val"][warm:], val["live"][warm:][:, J], val["time"][warm:], kappa, h, rad, calm, cap),
+                                        lab_val, "2018-01-29", "2018-12-31 23:55")
+    for kappa, h, rad, calm in itertools.product(*GRID):          # alarm settings, no cap on the mute
+        sc = val_score(kappa, h, rad, calm, np.inf)
         if best is None or sc["score"] > best[0]:
-            best = (sc["score"], kappa, h, sc, rad, calm)
-    _, kappa, h, sc_val, rad, calm = best
-    sc = scoring.score_detections(detect(zs["test"], test["live"][:, J], test["time"], kappa, h, rad, calm),
+            best = (sc["score"], kappa, h, sc, rad, calm, np.inf)
+    for cap in MUTE_CAPS:                                         # then the cap, with those settings fixed
+        if not np.isinf(cap):
+            sc = val_score(*best[1:3], *best[4:6], cap)
+            if sc["score"] > best[0]:
+                best = (sc["score"], best[1], best[2], sc, best[4], best[5], cap)
+    _, kappa, h, sc_val, rad, calm, cap = best
+    sc = scoring.score_detections(detect(zs["test"], test["live"][:, J], test["time"], kappa, h, rad, calm, cap),
                                   lab_test, "2019-01-01", "2019-12-31 23:55")
     d = sc.pop("detail"); sc_val.pop("detail")
     tp = d[d.kind == "TP"]
     starts = {p: max(lab_test.index[lab_test[p].to_numpy() > 0][0], pd.Timestamp("2019-01-01")) for p in tp.leak}
     delay = [(row.time - starts[row.leak]).total_seconds() / 3600 for row in tp.itertuples()]
-    results[mname] = dict(kappa=kappa, h=h, mute_radius_m=rad, calm_hours=calm,
+    # attribution: leaks already active on 1 January 2019 (carried over from the validation year) against new ones
+    carried = set(lab_test.columns[(lab_test.loc["2019-01-01 00:00"].to_numpy() > 0)])
+    first_half = pd.Timestamp("2019-07-01")
+    results[mname] = dict(kappa=kappa, h=h, mute_radius_m=rad, calm_hours=calm, max_mute_hours=(None if np.isinf(cap) else cap),
                           validation_2018={k: round(float(v), 3) for k, v in sc_val.items()},
                           test_2019={k: round(float(v), 3) for k, v in sc.items()},
                           median_hours_to_detection=round(float(np.median(delay)), 1) if delay else None,
-                          median_distance_m=round(float(tp.distance.median()), 1) if len(tp) else None)
+                          median_distance_m=round(float(tp.distance.median()), 1) if len(tp) else None,
+                          carried_over=dict(leaks=len(carried), found=int(tp.leak.isin(carried).sum()),
+                                            score=round(float(tp.score[tp.leak.isin(carried)].sum()), 1),
+                                            share_of_max=round(float(tp.score[tp.leak.isin(carried)].sum() / sc["max_score"]), 3)),
+                          new_in_2019=dict(leaks=int(sc["leaks"]) - len(carried), found=int((~tp.leak.isin(carried)).sum()),
+                                           score=round(float(tp.score[~tp.leak.isin(carried)].sum()), 1),
+                                           share_of_max=round(float(tp.score[~tp.leak.isin(carried)].sum() / sc["max_score"]), 3)),
+                          alarms_after_july=int((d.time >= first_half).sum()), last_alarm=str(d.time.max()) if len(d) else None)
     d.to_csv(RES / f"detections_{args.name}_{mname}.csv", index=False); series[mname] = d
     print(mname, json.dumps(results[mname]), flush=True)
 _f = RES / f"detection_{args.name}.json"

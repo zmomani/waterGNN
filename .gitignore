@@ -6,3 +6,4 @@ data/valves.csv
 data/leaks.csv
 data/demand.npz
 *.npz
+!models/norm_*.npz
