@@ -8,7 +8,7 @@ that did not fit the conference length:
 - calibration of the intermittent regime and the single-burst signature (Figs. 2, 4, 5);
 - GNN structure and layer diagrams (Figs. 6–7);
 - per-leak detection timelines for E1 and E3 (Figs. 13, 15);
-- all-experiments bar chart with the normal residual (Fig. 14);
+- all-experiments bar chart with the normal residual (Fig. 14); one-week signals (Fig. 3); E1 results table (Table 6);
 - method-families table, simulation-run list and experiment table (Tables 1, 3, 4);
 - classification confusion matrices (Table 9);
 - Appendix A, core routines of the generator.
